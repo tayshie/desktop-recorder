@@ -1,2 +1,9 @@
-PyAudioWPatch>=0.2.12.7
 numpy>=1.24
+
+# Windows: PortAudio fork with WASAPI loopback support
+PyAudioWPatch>=0.2.12.7; sys_platform == "win32"
+
+# Linux / macOS: regular PortAudio bindings
+PyAudio>=0.2.14; sys_platform != "win32"
+send2trash>=1.8; sys_platform != "win32"
+pynput>=1.7.6; sys_platform != "win32"

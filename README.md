@@ -1,8 +1,10 @@
 # Desktop Recorder
 
-A tiny Windows recorder that captures **what your speakers are playing** (WASAPI loopback)
-and, at the same time, your **microphone on a separate track** — then asks you to
-**Keep** or **Delete** each time you stop.
+A tiny recorder that captures **what your speakers are playing** (loopback) and, at the
+same time, your **microphone on a separate track** — then asks you to **Keep** or
+**Delete** each time you stop.
+
+Runs on **Windows 10/11**, **Linux** (PulseAudio/PipeWire) and **macOS** (with BlackHole).
 
 <img src="docs/window.png" width="400" alt="Desktop Recorder window">
 
@@ -10,25 +12,55 @@ and, at the same time, your **microphone on a separate track** — then asks you
 
 - Start / stop from any app with **Ctrl+Alt+R**
 - System audio and mic land in **two separate WAV files** (different sample rates are kept as-is, no resampling)
-- Save or throw away the take immediately after stopping (Delete = Recycle Bin, recoverable)
+- Save or throw away the take immediately after stopping (Delete = Recycle Bin / Trash, recoverable)
 - Live level meters, crash-safe WAV headers, dark always-on-top mini window
 - No ffmpeg, no background service, ~1 file of Python
 
-## Run it
+## Install a prebuilt binary
 
-Double-click **`Desktop Recorder.vbs`** (no console window), or:
+Native binaries are built by GitHub Actions for every release:
 
-```
-pythonw recorder.py
-```
+| Platform | Download | Notes |
+|---|---|---|
+| Windows x64 | `DesktopRecorder-windows-x64.zip` | unzip, run `DesktopRecorder.exe` |
+| Linux x64 | `DesktopRecorder-linux-x64.zip` | `chmod +x DesktopRecorder`, needs PipeWire/PulseAudio |
+| macOS (Apple Silicon) | `DesktopRecorder-macos-arm64.zip` | unsigned: `xattr -dr com.apple.quarantine "DesktopRecorder.app"` |
+| macOS (Intel) | `DesktopRecorder-macos-x64.zip` | same quarantine note |
 
-A shortcut named **Desktop Recorder** is on your desktop.
+System-audio capture needs a loopback source:
 
-If dependencies are missing:
+- **Windows** — WASAPI loopback, built in.
+- **Linux** — the monitor of your default sink (PipeWire/PulseAudio provides it; if it
+  is missing, `pactl load-module module-null-sink` or set one up in `pavucontrol`).
+- **macOS** — install [BlackHole](https://existential.audio/blackhole/) (or Loopback);
+  the app picks it up automatically.
+
+## Run from source
 
 ```
 python -m pip install -r requirements.txt
+python recorder.py            # or pythonw recorder.py on Windows
 ```
+
+macOS/Linux additionally use `pynput` for the global hotkey (macOS asks for
+Accessibility permission the first time) and `send2trash` for Delete.
+
+## Build the binaries yourself
+
+```bash
+python -m pip install -r requirements.txt pyinstaller
+python build.py --zip         # -> dist/DesktopRecorder-*.zip
+```
+
+PyInstaller cannot cross-compile, so run it on each OS. The workflow in
+`.github/workflows/build.yml` does this for Windows, Linux and both macOS
+architectures, uploading artifacts and attaching them to a release when you push a
+`v*` tag:
+
+```bash
+git tag v1.0.0 && git push --tags
+```
+
 
 ## Using it
 
@@ -58,8 +90,10 @@ they can be aligned by their start time in any editor (Audacity, Reaper, …).
 
 ## Notes & limits
 
-- **WASAPI loopback = Windows 10/11 only.** The recorder taps the *default output*
-  device unless you pick another one in Devices… (★ marks the default).
+- **Loopback capture is platform-specific.** Windows uses WASAPI; Linux uses the
+  monitor source of your default sink; macOS needs a virtual device such as BlackHole.
+  The recorder taps the *default output* unless you pick another one in Devices…
+  (★ marks the default).
 - DRM/protected streams (some streaming services) are muted by the OS at the driver
   level and cannot be captured — that is a Windows limitation, not a bug here.
 - If a device is unplugged mid-take, that track stops early; the other keeps going
@@ -87,7 +121,9 @@ shortcut to `Desktop Recorder.vbs` in there.
 
 ```
 recorder.py            the app
-Desktop Recorder.vbs   launcher without a console
+Desktop Recorder.vbs   launcher without a console (Windows)
+build.py               PyInstaller build for the current OS
+.github/workflows/     CI matrix: Windows / Linux / macOS builds
 icon.ico               app / shortcut icon
-requirements.txt       PyAudioWPatch, numpy
+requirements.txt       per-platform dependencies
 ```

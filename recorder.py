@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Desktop Recorder - a tiny Windows recorder for system (desktop) audio and microphone.
+Desktop Recorder - a tiny recorder for system (desktop) audio and microphone.
 
 Features
-  * WASAPI loopback capture of whatever is playing on your speakers/headphones
+  * Loopback capture of whatever is playing on your speakers/headphones
+    (WASAPI on Windows, PulseAudio/PipeWire monitor on Linux, BlackHole-style
+    virtual input on macOS)
   * Optional simultaneous microphone capture on a SEPARATE track
   * Global hotkey (default Ctrl+Alt+R) to start/stop from any app
-  * On stop you choose: Keep / Delete (moves to Recycle Bin) / Play
+  * On stop you choose: Keep / Delete (Recycle Bin / Trash) / Play
   * Crash-safe WAV writing (header patched while recording)
 
 Usage
@@ -14,31 +16,47 @@ Usage
   python recorder.py           # same, with a console
   python recorder.py --selftest  # record 2.5s, verify files, delete them
 
-Requires: Windows 10/11, Python 3.9+, PyAudioWPatch, numpy
+Requires: Python 3.9+, numpy, and
+  Windows: PyAudioWPatch
+  Linux:   PyAudio (PulseAudio/PipeWire monitor source)
+  macOS:   PyAudio + BlackHole (or another virtual loopback device)
 """
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.wintypes  # noqa: F401  (needed before ctypes.wintypes.MSG is used)
 import json
 import os
 import queue
 import struct
+import subprocess
 import sys
 import threading
 import time
-import winsound
 from pathlib import Path
+
+IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+
+if IS_WIN:
+    import ctypes
+    import ctypes.wintypes  # noqa: F401  (needed before ctypes.wintypes.MSG is used)
+    import winsound
+else:
+    import ctypes  # still used for the Recycle Bin fallbacks on some builds
 
 # ---------------------------------------------------------------- dependencies
 try:
-    import pyaudiowpatch as pyaudio
+    if IS_WIN:
+        import pyaudiowpatch as pyaudio
+    else:
+        import pyaudio
     import numpy as np
 except Exception as exc:  # pragma: no cover - friendly message instead of stack
+    pkg = "PyAudioWPatch" if IS_WIN else "PyAudio"
     sys.stderr.write(
         "Missing dependency: %s\n"
-        "Install with:  python -m pip install PyAudioWPatch numpy\n" % exc
+        "Install with:  python -m pip install %s numpy\n" % (exc, pkg)
     )
     raise
 
@@ -46,9 +64,34 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 APP_NAME = "Desktop Recorder"
-CONFIG_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "DesktopRecorder"
+
+
+def _config_dir() -> Path:
+    if IS_WIN:
+        return Path(os.getenv("APPDATA", str(Path.home()))) / "DesktopRecorder"
+    if IS_MAC:
+        return Path.home() / "Library" / "Application Support" / "DesktopRecorder"
+    base = Path(os.getenv("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return base / "DesktopRecorder"
+
+
+def _default_out() -> Path:
+    if IS_LINUX:
+        music = os.getenv("XDG_MUSIC_DIR")
+        if music:
+            return Path(music) / "Desktop Recordings"
+    return Path.home() / "Music" / "Desktop Recordings"
+
+
+CONFIG_DIR = _config_dir()
 CONFIG_FILE = CONFIG_DIR / "config.json"
-DEFAULT_OUT = Path.home() / "Music" / "Desktop Recordings"
+DEFAULT_OUT = _default_out()
+
+UI_FONT = "Segoe UI" if IS_WIN else (".AppleSystemUIFont" if IS_MAC else "DejaVu Sans")
+MONO_FONT = "Consolas" if IS_WIN else ("Menlo" if IS_MAC else "DejaVu Sans Mono")
+
+# Set from the Tk root at startup; used by clamp_pos on non-Windows platforms.
+_SCREEN_RECT = (0, 0, 1920, 1080)
 
 # ---------------------------------------------------------------- look & feel
 BG = "#15171b"
@@ -93,6 +136,8 @@ class _RECT(ctypes.Structure):
 
 def work_area() -> tuple[int, int, int, int]:
     """Usable desktop rect (excludes the taskbar), in physical pixels."""
+    if not IS_WIN:
+        return _SCREEN_RECT
     r = _RECT()
     try:
         ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0)  # SPI_GETWORKAREA
@@ -113,6 +158,8 @@ def clamp_pos(x: int, y: int, w: int, h: int, chrome: int = 36) -> tuple[int, in
 
 def darken_titlebar(win) -> None:
     """Ask DWM for a dark caption bar so the native frame matches the app."""
+    if not IS_WIN:
+        return
     try:
         win.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
@@ -127,29 +174,75 @@ def darken_titlebar(win) -> None:
 
 
 def recycle(paths) -> bool:
-    """Send files to the Recycle Bin so a mistaken delete is recoverable."""
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", ctypes.c_void_p),
-            ("wFunc", ctypes.c_uint),
-            ("pFrom", ctypes.c_wchar_p),
-            ("pTo", ctypes.c_wchar_p),
-            ("fFlags", ctypes.c_ushort),
-            ("fAnyOperationsAborted", ctypes.c_int),
-            ("hNameMappings", ctypes.c_void_p),
-            ("lpszProgressTitle", ctypes.c_wchar_p),
-        ]
-
+    """Send files to the Recycle Bin / Trash so a mistaken delete is recoverable."""
     items = [str(p) for p in paths if Path(p).exists()]
     if not items:
         return True
-    buf = "\0".join(items) + "\0\0"
-    op = SHFILEOPSTRUCTW()
-    op.wFunc = 3  # FO_DELETE
-    op.pFrom = buf
-    op.fFlags = 0x40 | 0x10 | 0x4 | 0x400  # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
-    res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-    return res == 0
+
+    if not IS_WIN:
+        try:
+            from send2trash import send2trash  # type: ignore
+            send2trash(items)
+            return True
+        except Exception:
+            pass
+        ok = True
+        for p in items:
+            try:
+                Path(p).unlink()
+            except Exception:
+                ok = False
+        return ok
+
+    try:
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", ctypes.c_void_p),
+                ("wFunc", ctypes.c_uint),
+                ("pFrom", ctypes.c_wchar_p),
+                ("pTo", ctypes.c_wchar_p),
+                ("fFlags", ctypes.c_ushort),
+                ("fAnyOperationsAborted", ctypes.c_int),
+                ("hNameMappings", ctypes.c_void_p),
+                ("lpszProgressTitle", ctypes.c_wchar_p),
+            ]
+
+        buf = "\0".join(items) + "\0\0"
+        op = SHFILEOPSTRUCTW()
+        op.wFunc = 3  # FO_DELETE
+        op.pFrom = buf
+        op.fFlags = 0x40 | 0x10 | 0x4 | 0x400  # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        return res == 0
+    except Exception:
+        ok = True
+        for p in items:
+            try:
+                Path(p).unlink()
+            except Exception:
+                ok = False
+        return ok
+
+
+def open_path(path: Path) -> None:
+    """Open a file or folder with the platform's default handler."""
+    if IS_WIN:
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif IS_MAC:
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+def beep(ok: bool = True, root: tk.Misc | None = None) -> None:
+    """Short system cue; never fatal."""
+    try:
+        if IS_WIN:
+            winsound.MessageBeep(winsound.MB_OK if ok else winsound.MB_ICONASTERISK)
+        elif root is not None:
+            root.bell()
+    except Exception:
+        pass
 
 
 def load_config() -> dict:
@@ -251,6 +344,81 @@ class Track:
         return self.frames / self.rate if self.rate else 0.0
 
 
+# ---------------------------------------------------------------- device discovery
+MONITOR_HINTS = ("monitor of", ".monitor", "blackhole", "soundflower",
+                 "loopback audio", "vb-cable", "existential audio")
+
+
+def is_monitor_name(name: str) -> bool:
+    n = (name or "").lower()
+    return any(h in n for h in MONITOR_HINTS)
+
+
+def list_loopbacks(pa) -> list:
+    """System-audio capture devices for the current platform."""
+    if IS_WIN:
+        try:
+            return list(pa.get_loopback_device_info_generator())
+        except Exception:
+            return []
+    # Linux/macOS: a "loopback" is a monitor source / virtual input device.
+    return [d for d in pa.get_device_info_generator()
+            if d["maxInputChannels"] > 0 and is_monitor_name(d.get("name", ""))]
+
+
+def list_inputs(pa) -> list:
+    """Real microphones/line-ins (monitor sources excluded)."""
+    out = []
+    for d in pa.get_device_info_generator():
+        if d["maxInputChannels"] <= 0 or d.get("isLoopbackDevice"):
+            continue
+        if not IS_WIN and is_monitor_name(d.get("name", "")):
+            continue
+        out.append(d)
+    return out
+
+
+def default_loopback(pa):
+    if IS_WIN:
+        try:
+            return pa.get_default_wasapi_loopback()
+        except Exception:
+            devs = list_loopbacks(pa)
+            return devs[0] if devs else None
+    devs = list_loopbacks(pa)
+    if not devs:
+        return None
+    try:  # prefer the monitor that belongs to the current default output
+        default_out = pa.get_default_output_device_info()
+        base = str(default_out.get("name", "")).split(":")[0].strip().lower()
+        if base:
+            for d in devs:
+                if base in str(d.get("name", "")).lower():
+                    return d
+    except Exception:
+        pass
+    return devs[0]
+
+
+def default_input(pa):
+    try:
+        return pa.get_default_input_device_info()
+    except Exception:
+        devs = list_inputs(pa)
+        return devs[0] if devs else None
+
+
+def loopback_help() -> str:
+    if IS_MAC:
+        return ("No loopback device found. Install BlackHole (or Loopback) to "
+                "capture system audio on macOS.")
+    if IS_LINUX:
+        return ("No monitor source found. On PulseAudio/PipeWire, enable a "
+                "monitor of your output (e.g. `pactl load-module module-null-sink` "
+                "or use pavucontrol -> Monitor).")
+    return "No system-audio (loopback) device found."
+
+
 # ---------------------------------------------------------------- app
 class RecorderApp:
     def __init__(self, root: tk.Tk, config: dict):
@@ -300,10 +468,10 @@ class RecorderApp:
         except Exception:
             pass
 
-        self.f_timer = tkfont.Font(family="Consolas", size=26, weight="bold")
-        self.f_ui = tkfont.Font(family="Segoe UI", size=9)
-        self.f_ui_b = tkfont.Font(family="Segoe UI", size=9, weight="bold")
-        self.f_btn = tkfont.Font(family="Segoe UI", size=11, weight="bold")
+        self.f_timer = tkfont.Font(family=MONO_FONT, size=26, weight="bold")
+        self.f_ui = tkfont.Font(family=UI_FONT, size=9)
+        self.f_ui_b = tkfont.Font(family=UI_FONT, size=9, weight="bold")
+        self.f_btn = tkfont.Font(family=UI_FONT, size=11, weight="bold")
 
         # status card: dot + timer + level meters
         card = tk.Frame(r, bg=CARD, highlightthickness=1, highlightbackground=EDGE)
@@ -343,7 +511,7 @@ class RecorderApp:
         )
         self.mode_menu.pack(side="left", fill="x", expand=True, padx=(10, 0))
 
-        self.btn_dev = tk.Label(row, text="⚙", bg=BG, fg=MUTED, font=("Segoe UI", 10), cursor="hand2")
+        self.btn_dev = tk.Label(row, text="⚙", bg=BG, fg=MUTED, font=(UI_FONT, 10), cursor="hand2")
         self.btn_dev.pack(side="right", padx=(8, 0))
         self.btn_dev.bind("<Button-1>", lambda e: self.open_devices())
         self.btn_dev.bind("<Enter>", lambda e: self.btn_dev.config(fg=FG))
@@ -378,7 +546,7 @@ class RecorderApp:
         self.btn_pin.bind("<Enter>", lambda e: self.btn_pin.config(fg=FG))
         self.btn_pin.bind("<Leave>", lambda e: self._paint_pin())
 
-        self.lbl_hint = tk.Label(r, text="Ctrl+Alt+R to start / stop", bg=BG, fg=MUTED, font=("Segoe UI", 8))
+        self.lbl_hint = tk.Label(r, text="Ctrl+Alt+R to start / stop", bg=BG, fg=MUTED, font=(UI_FONT, 8))
         self.lbl_hint.pack(side="bottom", pady=(0, 6))
 
         self.menu = tk.Menu(r, tearoff=0, bg=CARD2, fg=FG, activebackground="#3b414b",
@@ -416,7 +584,7 @@ class RecorderApp:
     def _meter_row(self, parent, label, color):
         rowf = tk.Frame(parent, bg=CARD)
         rowf.pack(fill="x", pady=1)
-        lbl = tk.Label(rowf, text=label, bg=CARD, fg=MUTED, font=("Segoe UI", 7, "bold"), width=4, anchor="w")
+        lbl = tk.Label(rowf, text=label, bg=CARD, fg=MUTED, font=(UI_FONT, 7, "bold"), width=4, anchor="w")
         lbl.pack(side="left")
         c = tk.Canvas(rowf, height=6, bg=CARD2, highlightthickness=0, bd=0)
         c.pack(side="left", fill="x", expand=True)
@@ -470,6 +638,9 @@ class RecorderApp:
     # ------------------------------------------------------------ hotkey
     def _start_hotkey(self) -> None:
         spec = str(self.cfg.get("hotkey", "ctrl+alt+r")).lower().replace(" ", "")
+        if not IS_WIN:
+            self._start_hotkey_pynput(spec)
+            return
         mods = 0
         key = ""
         for part in spec.split("+"):
@@ -505,6 +676,43 @@ class RecorderApp:
 
         threading.Thread(target=run, daemon=True, name="hotkey").start()
 
+    def _start_hotkey_pynput(self, spec: str) -> None:
+        """Global hotkey on Linux/macOS via pynput (X11, Wayland w/ portal, Quartz)."""
+        try:
+            from pynput import keyboard
+        except Exception:
+            self._hotkey_ok = False
+            self.events.put(("hotkey_nolib",))
+            return
+
+        mods = {
+            "ctrl": "<ctrl>", "control": "<ctrl>",
+            "alt": "<alt>", "option": "<alt>",
+            "shift": "<shift>",
+            "win": "<cmd>", "windows": "<cmd>", "cmd": "<cmd>", "super": "<cmd>",
+        }
+        parts: list[str] = []
+        key = ""
+        for part in spec.split("+"):
+            if part in mods:
+                parts.append(mods[part])
+            elif part:
+                key = part
+        if not (len(key) == 1 and key.isalnum()):
+            self._hotkey_ok = False
+            return
+        combo = "+".join(parts + [key])
+
+        def run() -> None:
+            try:
+                self.events.put(("hotkey_ok",))
+                with keyboard.GlobalHotKeys({combo: lambda: self.events.put(("toggle",))}) as h:
+                    h.join()
+            except Exception:
+                self.events.put(("hotkey_fail",))
+
+        threading.Thread(target=run, daemon=True, name="hotkey").start()
+
     # ------------------------------------------------------------ event pump
     def _pump(self) -> None:
         try:
@@ -517,6 +725,8 @@ class RecorderApp:
                     self.lbl_hint.config(text="Hotkey unavailable (already in use)")
                 elif kind == "hotkey_ok":
                     self.lbl_hint.config(text=f"{self.cfg.get('hotkey', 'ctrl+alt+r').upper()} to start / stop")
+                elif kind == "hotkey_nolib":
+                    self.lbl_hint.config(text="Install pynput for the global hotkey")
                 elif kind == "flash":
                     self.flash(rest[0])
         except queue.Empty:
@@ -551,24 +761,16 @@ class RecorderApp:
 
     # ------------------------------------------------------------ devices
     def loopbacks(self):
-        try:
-            return list(self.pa.get_loopback_device_info_generator())
-        except Exception:
-            return []
+        return list_loopbacks(self.pa)
 
     def inputs(self):
-        out = []
-        for d in self.pa.get_device_info_generator():
-            if d["maxInputChannels"] > 0 and not d.get("isLoopbackDevice"):
-                out.append(d)
-        return out
+        return list_inputs(self.pa)
 
     def default_loopback(self):
-        try:
-            return self.pa.get_default_wasapi_loopback()
-        except Exception:
-            devs = self.loopbacks()
-            return devs[0] if devs else None
+        return default_loopback(self.pa)
+
+    def loopback_help(self) -> str:
+        return loopback_help()
 
     def _resolve_loopback(self):
         idx = self.cfg.get("loop_index")
@@ -589,11 +791,7 @@ class RecorderApp:
             for d in self.inputs():
                 if d["index"] == idx:
                     return d
-        try:
-            return self.pa.get_default_input_device_info()
-        except Exception:
-            devs = self.inputs()
-            return devs[0] if devs else None
+        return default_input(self.pa)
 
     # ------------------------------------------------------------ recording
     def toggle_recording(self) -> None:
@@ -618,7 +816,7 @@ class RecorderApp:
             if self.mode in ("both", "sys"):
                 d = self._resolve_loopback()
                 if not d:
-                    raise RuntimeError("No system-audio (loopback) device found.")
+                    raise RuntimeError(self.loopback_help())
                 ch = min(2, int(d["maxInputChannels"]))
                 rate = int(d["defaultSampleRate"])
                 suffix = "_sys" if self.mode == "both" else ""
@@ -685,10 +883,7 @@ class RecorderApp:
         self.btn_rec.config(text="■  Stop & review", bg="#3a3f47", activebackground="#454b55")
         self.dot.itemconfig(self._dot_id, fill=ACCENT)
         self._update_source_glyphs()
-        try:
-            winsound.MessageBeep(winsound.MB_ICONASTERISK)
-        except Exception:
-            pass
+        beep(True, self.root)
 
     def _teardown_streams(self) -> None:
         for s in self.streams:
@@ -717,10 +912,7 @@ class RecorderApp:
         self.dot.itemconfig(self._dot_id, fill=MUTED)
         self.lbl_time.config(text="00:00")
         self._levels = {k: 0.0 for k in self._levels}
-        try:
-            winsound.MessageBeep(winsound.MB_OK)
-        except Exception:
-            pass
+        beep(True, self.root)
 
         audio_tracks = [t for t in self.tracks if t.frames > 0]
         leftovers = [t for t in self.tracks if t.frames <= 0]
@@ -788,12 +980,12 @@ class RecorderApp:
         dlg.geometry(f"{w}x{h}+{x}+{y}")
         darken_titlebar(dlg)
 
-        tk.Label(dlg, text="Recording finished", bg=BG, fg=FG, font=("Segoe UI", 12, "bold")).pack(
+        tk.Label(dlg, text="Recording finished", bg=BG, fg=FG, font=(UI_FONT, 12, "bold")).pack(
             anchor="w", padx=18, pady=(16, 2)
         )
         mins, secs = divmod(int(duration), 60)
         tk.Label(
-            dlg, text=f"{mins:02d}:{secs:02d}  •  {len(tracks)} track(s)", bg=BG, fg=MUTED, font=("Segoe UI", 9)
+            dlg, text=f"{mins:02d}:{secs:02d}  •  {len(tracks)} track(s)", bg=BG, fg=MUTED, font=(UI_FONT, 9)
         ).pack(anchor="w", padx=18)
 
         body = tk.Frame(dlg, bg=BG)
@@ -802,10 +994,10 @@ class RecorderApp:
             row = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=EDGE)
             row.pack(fill="x", pady=2)
             tk.Label(row, text=t.label, bg=CARD, fg=BLUE if t.label == "System" else GREEN,
-                     font=("Segoe UI", 9, "bold"), width=11, anchor="w").pack(side="left", padx=(10, 0), pady=7)
+                     font=(UI_FONT, 9, "bold"), width=11, anchor="w").pack(side="left", padx=(10, 0), pady=7)
             tk.Label(row, text=human_size(t.path.stat().st_size), bg=CARD, fg=MUTED,
-                     font=("Segoe UI", 8)).pack(side="left")
-            play = tk.Label(row, text="▶ play", bg=CARD, fg=MUTED, font=("Segoe UI", 8), cursor="hand2")
+                     font=(UI_FONT, 8)).pack(side="left")
+            play = tk.Label(row, text="▶ play", bg=CARD, fg=MUTED, font=(UI_FONT, 8), cursor="hand2")
             play.pack(side="right", padx=10)
             play.bind("<Button-1>", lambda e, p=t.path: self._play(p))
             play.bind("<Enter>", lambda e, w=play: w.config(fg=FG))
@@ -818,17 +1010,17 @@ class RecorderApp:
             result["v"] = v
             dlg.destroy()
 
-        del_btn = tk.Button(bf, text="Delete", bg=CARD2, fg="#ff8a8c", font=("Segoe UI", 10),
+        del_btn = tk.Button(bf, text="Delete", bg=CARD2, fg="#ff8a8c", font=(UI_FONT, 10),
                             bd=0, relief="flat", cursor="hand2", activebackground="#3b414b",
                             activeforeground="#ff8a8c", command=lambda: choose("delete"))
         del_btn.pack(side="left", ipadx=16, ipady=6)
-        keep_btn = tk.Button(bf, text="Keep", bg=GREEN, fg="#08130c", font=("Segoe UI", 10, "bold"),
+        keep_btn = tk.Button(bf, text="Keep", bg=GREEN, fg="#08130c", font=(UI_FONT, 10, "bold"),
                              bd=0, relief="flat", cursor="hand2", activebackground="#2eae5e",
                              activeforeground="#08130c", command=lambda: choose("keep"))
         keep_btn.pack(side="right", ipadx=26, ipady=6)
 
         tk.Label(bf, text="  Enter = keep   Esc = delete", bg=BG, fg=MUTED,
-                 font=("Segoe UI", 8)).pack(side="right", padx=10)
+                 font=(UI_FONT, 8)).pack(side="right", padx=10)
 
         dlg.bind("<Return>", lambda e: choose("keep"))
         dlg.bind("<Escape>", lambda e: choose("delete"))
@@ -845,7 +1037,7 @@ class RecorderApp:
 
     def _play(self, path: Path) -> None:
         try:
-            os.startfile(str(path))
+            open_path(path)
         except Exception as exc:
             self.flash(f"Cannot play: {exc}")
 
@@ -861,7 +1053,7 @@ class RecorderApp:
     def open_folder(self) -> None:
         try:
             self.base_dir.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(self.base_dir))
+            open_path(self.base_dir)
         except Exception as exc:
             self.flash(f"Cannot open folder: {exc}")
 
@@ -886,24 +1078,24 @@ class RecorderApp:
         loops = self.loopbacks()
         mics = self.inputs()
 
-        tk.Label(dlg, text="System audio (loopback)", bg=BG, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(
+        tk.Label(dlg, text="System audio (loopback)", bg=BG, fg=MUTED, font=(UI_FONT, 9, "bold")).pack(
             anchor="w", padx=16, pady=(14, 4))
         lb1 = tk.Listbox(dlg, bg=CARD, fg=FG, selectbackground=CARD2, selectforeground=FG,
-                         highlightthickness=1, highlightbackground=EDGE, bd=0, font=("Segoe UI", 9),
+                         highlightthickness=1, highlightbackground=EDGE, bd=0, font=(UI_FONT, 9),
                          activestyle="none", height=6)
         lb1.pack(fill="x", padx=16)
 
-        tk.Label(dlg, text="Microphone", bg=BG, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(
+        tk.Label(dlg, text="Microphone", bg=BG, fg=MUTED, font=(UI_FONT, 9, "bold")).pack(
             anchor="w", padx=16, pady=(12, 4))
         lb2 = tk.Listbox(dlg, bg=CARD, fg=FG, selectbackground=CARD2, selectforeground=FG,
-                         highlightthickness=1, highlightbackground=EDGE, bd=0, font=("Segoe UI", 9),
+                         highlightthickness=1, highlightbackground=EDGE, bd=0, font=(UI_FONT, 9),
                          activestyle="none", height=6)
         lb2.pack(fill="x", padx=16)
 
         cur_loop = self.cfg.get("loop_index")
         cur_mic = self.cfg.get("mic_index")
         try:
-            dflt = self.pa.get_default_wasapi_loopback()
+            dflt = self.default_loopback()
             dflt_loop = dflt["index"] if dflt else None
         except Exception:
             dflt_loop = None
@@ -919,7 +1111,7 @@ class RecorderApp:
 
         note = tk.Label(dlg, text="Tip: pick the device you actually hear audio on. "
                                   "If it is missing, play something and reopen this window.",
-                        bg=BG, fg=MUTED, font=("Segoe UI", 8), wraplength=480, justify="left")
+                        bg=BG, fg=MUTED, font=(UI_FONT, 8), wraplength=480, justify="left")
         note.pack(anchor="w", padx=16, pady=(10, 0))
 
         bf = tk.Frame(dlg, bg=BG)
@@ -936,12 +1128,12 @@ class RecorderApp:
             dlg.destroy()
             self.flash("Devices updated.")
 
-        tk.Button(bf, text="Save", bg=GREEN, fg="#08130c", font=("Segoe UI", 10, "bold"), bd=0,
+        tk.Button(bf, text="Save", bg=GREEN, fg="#08130c", font=(UI_FONT, 10, "bold"), bd=0,
                   relief="flat", cursor="hand2", command=save).pack(side="right", ipadx=22, ipady=5)
-        tk.Button(bf, text="Cancel", bg=CARD2, fg=FG, font=("Segoe UI", 10), bd=0, relief="flat",
+        tk.Button(bf, text="Cancel", bg=CARD2, fg=FG, font=(UI_FONT, 10), bd=0, relief="flat",
                   cursor="hand2", activebackground="#3b414b", command=dlg.destroy).pack(
             side="right", padx=8, ipadx=14, ipady=5)
-        tk.Button(bf, text="Refresh", bg=CARD2, fg=FG, font=("Segoe UI", 10), bd=0, relief="flat",
+        tk.Button(bf, text="Refresh", bg=CARD2, fg=FG, font=(UI_FONT, 10), bd=0, relief="flat",
                   cursor="hand2", activebackground="#3b414b",
                   command=lambda: (dlg.destroy(), self.open_devices())).pack(side="left", ipadx=14, ipady=5)
 
@@ -966,12 +1158,16 @@ class RecorderApp:
 def selftest() -> int:
     """Record 2.5 s from loopback + mic, verify WAV files, then delete them."""
     pa = pyaudio.PyAudio()
-    tmp = Path(os.getenv("TEMP", ".")) / "deskrec_selftest"
+    tmp = Path(os.getenv("TEMP") or os.getenv("TMPDIR") or ".") / "deskrec_selftest"
     tmp.mkdir(parents=True, exist_ok=True)
     made = []
     try:
-        loop = pa.get_default_wasapi_loopback()
-        mic = pa.get_default_input_device_info()
+        loop = default_loopback(pa)
+        mic = default_input(pa)
+        if loop is None:
+            raise RuntimeError(loopback_help())
+        if mic is None:
+            raise RuntimeError("No microphone device found.")
         print("loopback:", loop["index"], loop["name"], int(loop["defaultSampleRate"]), "Hz")
         print("mic     :", mic["index"], mic["name"], int(mic["defaultSampleRate"]), "Hz")
 
@@ -1029,11 +1225,17 @@ def main() -> int:
         return selftest()
 
     cfg = load_config()
+    if IS_WIN:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    root = tk.Tk()
+    global _SCREEN_RECT
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        _SCREEN_RECT = (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
     except Exception:
         pass
-    root = tk.Tk()
     app = RecorderApp(root, cfg)
     if not app._hotkey_ok:
         app.flash("Hotkey could not be registered.")
