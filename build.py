@@ -11,6 +11,7 @@ for the ELF binary and on macOS for the .app. The GitHub Actions workflow in
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,36 @@ DIST = ROOT / "dist"
 APP = "DesktopRecorder"
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
+
+# X11/XCB client libraries tkinter needs at runtime. PyInstaller leaves these to
+# the host system, which breaks on minimal distros/CI images; bundle them.
+LINUX_XLIBS = (
+    "libxcb.so.1", "libX11.so.6", "libX11-xcb.so.1", "libXau.so.6",
+    "libXdmcp.so.6", "libXext.so.6", "libXss.so.1", "libXrender.so.1",
+    "libXi.so.6", "libfontconfig.so.1", "libfreetype.so.6", "libexpat.so.1",
+    "libpng16.so.16", "libbrotlidec.so.1", "libbrotlicommon.so.1",
+    "libbsd.so.0", "libmd.so.0",
+)
+
+
+def find_shared_lib(name: str) -> Path | None:
+    """Locate a shared library via ldconfig, falling back to common dirs."""
+    try:
+        out = subprocess.run(["ldconfig", "-p"], capture_output=True, text=True).stdout
+        for line in out.splitlines():
+            if name in line and "=>" in line:
+                p = Path(line.split("=>")[-1].strip())
+                if p.exists():
+                    return p
+    except Exception:
+        pass
+    for base in ("/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+                 "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+                 "/usr/lib64", "/usr/lib", "/lib"):
+        p = Path(base) / name
+        if p.exists():
+            return p
+    return None
 
 
 def make_icns() -> Path | None:
@@ -65,7 +96,16 @@ def build() -> Path:
         if icns:
             cmd += ["--icon", str(icns)]
         cmd += ["--osx-bundle-identifier", "com.tayshie.desktoprecorder"]
-    # Linux: no icon argument (ELF has no embedded icon)
+    else:
+        # Linux: no icon argument (ELF has no embedded icon), but ship the
+        # X11/XCB client libraries tkinter loads at runtime.
+        added = []
+        for lib in LINUX_XLIBS:
+            p = find_shared_lib(lib)
+            if p:
+                cmd += ["--add-binary", f"{p}{os.pathsep}."]
+                added.append(lib)
+        print(f"[build] bundling {len(added)} X11 libs")
 
     cmd.append(str(ROOT / "recorder.py"))
     print("[build]", " ".join(cmd))
