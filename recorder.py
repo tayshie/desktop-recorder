@@ -354,6 +354,14 @@ def is_monitor_name(name: str) -> bool:
     return any(h in n for h in MONITOR_HINTS)
 
 
+def iter_devices(pa):
+    """Device iterator that works with PyAudio and PyAudioWPatch."""
+    gen = getattr(pa, "get_device_info_generator", None)
+    if callable(gen):
+        return gen()
+    return (pa.get_device_info_by_index(i) for i in range(pa.get_device_count()))
+
+
 def list_loopbacks(pa) -> list:
     """System-audio capture devices for the current platform."""
     if IS_WIN:
@@ -362,14 +370,14 @@ def list_loopbacks(pa) -> list:
         except Exception:
             return []
     # Linux/macOS: a "loopback" is a monitor source / virtual input device.
-    return [d for d in pa.get_device_info_generator()
+    return [d for d in iter_devices(pa)
             if d["maxInputChannels"] > 0 and is_monitor_name(d.get("name", ""))]
 
 
 def list_inputs(pa) -> list:
     """Real microphones/line-ins (monitor sources excluded)."""
     out = []
-    for d in pa.get_device_info_generator():
+    for d in iter_devices(pa):
         if d["maxInputChannels"] <= 0 or d.get("isLoopbackDevice"):
             continue
         if not IS_WIN and is_monitor_name(d.get("name", "")):
